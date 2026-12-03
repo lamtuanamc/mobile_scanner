@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.util.Size
@@ -19,6 +20,7 @@ import android.view.Surface
 import androidx.annotation.VisibleForTesting
 import androidx.camera.camera2.Camera2Config
 import androidx.camera.core.Camera
+import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraXConfig
 import androidx.camera.core.ExperimentalGetImage
@@ -28,9 +30,11 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceRequest
 import androidx.camera.core.TorchState
+import androidx.camera.core.UseCase
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.effects.OverlayEffect
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.Quality
@@ -99,6 +103,9 @@ class MobileScanner(
     private var currentRecording: Recording? = null
     private var recordingStopping = false
     private val recordingStopCallbacks = mutableListOf<() -> Unit>()
+    private val recordingOverlayDrawer = RecordingOverlayDrawer()
+    private var overlayEffect: OverlayEffect? = null
+    private var overlayThread: HandlerThread? = null
 
     companion object {
         /// Error code reported when a recording could not be started at all.
@@ -365,12 +372,19 @@ class MobileScanner(
         return if (mediaDir != null && mediaDir.exists()) mediaDir else context.filesDir
     }
 
-    fun startRecording(id: String?, recordStateCallback: RecordStateCallback, videoRecordCompletionCallback: VideoRecordCompletionCallback) {
+    fun startRecording(
+        id: String?,
+        overlay: RecordingOverlay?,
+        recordStateCallback: RecordStateCallback,
+        videoRecordCompletionCallback: VideoRecordCompletionCallback,
+    ) {
         // Includes pending and finalizing recordings, before/after the Start event.
         if (currentRecording != null) {
-            videoRecordCompletionCallback(null, id, RECORDING_NOT_STARTED)
+            videoRecordCompletionCallback(null, id, RECORDING_NOT_STARTED, false)
             return
         }
+        // Set before the first frame so the whole video carries the overlay.
+        recordingOverlayDrawer.start(overlay)
         var recording: Recording? = null
         try {
             val videoFile = File(outputDirectory, "${java.util.UUID.randomUUID()}.mp4")
@@ -385,23 +399,25 @@ class MobileScanner(
                     }
                     is VideoRecordEvent.Finalize -> {
                         val error = recordEvent.error
+                        val isCurrent = currentRecording === recording
+                        val overlaid = isCurrent && recordingOverlayDrawer.stop()
                         if (!recordEvent.hasError()) {
                             Log.d("TAG", "Video recording succeeded: ${recordEvent.outputResults.outputUri}")
                             videoRecordCompletionCallback(
-                                recordEvent.outputResults.outputUri.path ?: videoFile.absolutePath, id, null)
+                                recordEvent.outputResults.outputUri.path ?: videoFile.absolutePath, id, null, overlaid)
                         } else if (!isOutputInvalid(error) && videoFile.exists() && videoFile.length() > 0) {
                             // Preserve potentially recoverable footage, including unknown
                             // errors. The error tells consumers playback may still fail.
                             Log.w("TAG", "Video recording finalized with error $error, output kept")
-                            videoRecordCompletionCallback(videoFile.absolutePath, id, error)
+                            videoRecordCompletionCallback(videoFile.absolutePath, id, error, overlaid)
                         } else {
                             Log.e("TAG", "Video recording error: $error", recordEvent.cause)
                             if (videoFile.exists()) {
                                 videoFile.delete()
                             }
-                            videoRecordCompletionCallback(null, id, error)
+                            videoRecordCompletionCallback(null, id, error, false)
                         }
-                        if (currentRecording === recording) {
+                        if (isCurrent) {
                             currentRecording = null
                             recordingStopping = false
                             // Match iOS: the file precedes the final state and method reply.
@@ -418,7 +434,8 @@ class MobileScanner(
         }
         if (recording == null) {
             // The camera is not bound (or start failed), so no Finalize event will ever come.
-            videoRecordCompletionCallback(null, id, RECORDING_NOT_STARTED)
+            recordingOverlayDrawer.stop()
+            videoRecordCompletionCallback(null, id, RECORDING_NOT_STARTED, false)
             recordStateCallback(0)
         } else {
             currentRecording = recording
@@ -514,6 +531,7 @@ class MobileScanner(
             }
 
             cameraProvider?.unbindAll()
+            releaseOverlayEffect()
             surfaceProducer = surfaceProducer ?: textureRegistry.createSurfaceProducer()
             val surfaceProvider: Preview.SurfaceProvider = createSurfaceProvider(surfaceProducer!!)
 
@@ -569,17 +587,8 @@ class MobileScanner(
                 .build()
             videoCapture = VideoCapture.withOutput(recorder)
 
-            val useCaseGroup = UseCaseGroup.Builder()
-                .addUseCase(preview!!)
-                .addUseCase(videoCapture!!)
-                .addUseCase(analysis)
-                .build()
             try {
-                camera = cameraProvider?.bindToLifecycle(
-                    activity as LifecycleOwner,
-                    cameraPosition,
-                    useCaseGroup
-                )
+                camera = bindUseCases(cameraPosition, listOf(preview!!, videoCapture!!, analysis))
                 cameraSelector = cameraPosition
             } catch(exception: Exception) {
                 mobileScannerErrorCallback(NoCamera())
@@ -640,6 +649,54 @@ class MobileScanner(
             )
         }, executor)
 
+    }
+
+    // The overlay is optional: a device that cannot bind the effect still records, without it.
+    private fun bindUseCases(cameraPosition: CameraSelector, useCases: List<UseCase>): Camera? {
+        val owner = activity as LifecycleOwner
+        val effect = createOverlayEffect()
+        if (effect != null) {
+            try {
+                return cameraProvider?.bindToLifecycle(owner, cameraPosition, useCaseGroup(useCases, effect))
+            } catch (e: Exception) {
+                Log.w("TAG", "Failed to bind the recording overlay, recording without it", e)
+                cameraProvider?.unbindAll()
+                releaseOverlayEffect()
+            }
+        }
+        return cameraProvider?.bindToLifecycle(owner, cameraPosition, useCaseGroup(useCases, null))
+    }
+
+    private fun useCaseGroup(useCases: List<UseCase>, effect: CameraEffect?): UseCaseGroup {
+        val builder = UseCaseGroup.Builder()
+        useCases.forEach { builder.addUseCase(it) }
+        effect?.let { builder.addEffect(it) }
+        return builder.build()
+    }
+
+    private fun createOverlayEffect(): OverlayEffect? {
+        return try {
+            val thread = HandlerThread("mobile_scanner.recording_overlay").apply { start() }
+            overlayThread = thread
+            OverlayEffect(CameraEffect.VIDEO_CAPTURE, 0, Handler(thread.looper)) { error ->
+                Log.e("TAG", "Recording overlay failed", error)
+                recordingOverlayDrawer.fail()
+            }.apply {
+                setOnDrawListener { frame -> recordingOverlayDrawer.draw(frame) }
+                overlayEffect = this
+            }
+        } catch (e: Exception) {
+            Log.w("TAG", "Failed to create the recording overlay", e)
+            releaseOverlayEffect()
+            null
+        }
+    }
+
+    private fun releaseOverlayEffect() {
+        overlayEffect?.close()
+        overlayEffect = null
+        overlayThread?.quitSafely()
+        overlayThread = null
     }
 
     /**
@@ -706,6 +763,7 @@ class MobileScanner(
         // Unbind the camera use cases, the preview is a use case.
         // The camera will be closed when the last use case is unbound.
         cameraProvider?.unbindAll()
+        releaseOverlayEffect()
 
         // Release the surface for the preview.
         surfaceProducer?.release()

@@ -13,14 +13,20 @@ class VideoRecorder {
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var audioInput: AVAssetWriterInput?
+    private var overlay: RecordingOverlay?
+    private var overlayAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    // A frame written without the overlay means the video cannot be reported as overlaid.
+    private var overlayMissed = false
     private var outputURL: URL?
     private var hasWrittenVideo = false
     private var sessionStarted = false
     private var finishing = false
-    private var onFinished: ((URL?) -> Void)?
+    private var onFinished: ((URL?, Bool) -> Void)?
     private var stopCallbacks: [() -> Void] = []
 
-    func startRecording(to url: URL, videoSettings: [String: Any], audioSettings: [String: Any]?, onFinished: @escaping (URL?) -> Void) throws {
+    /// `onFinished` receives the video, or nil when none was kept, and whether every frame carries the overlay.
+    func startRecording(to url: URL, videoSettings: [String: Any], audioSettings: [String: Any]?,
+                        overlay: RecordingOverlay? = nil, onFinished: @escaping (URL?, Bool) -> Void) throws {
         try queue.sync {
             guard writer == nil else { throw RecordingError.alreadyRecording }
             guard !FileManager.default.fileExists(atPath: url.path) else {
@@ -41,6 +47,18 @@ class VideoRecorder {
             writer = newWriter
             videoInput = video
             audioInput = audio
+            if let overlay = overlay,
+               let width = videoSettings[AVVideoWidthKey] as? Int,
+               let height = videoSettings[AVVideoHeightKey] as? Int {
+                // Frames are rendered at the output size, so the encoder does not scale them again.
+                self.overlay = overlay
+                overlayAdaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferWidthKey as String: width,
+                    kCVPixelBufferHeightKey as String: height,
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+                ])
+            }
             outputURL = url
             self.onFinished = onFinished
         }
@@ -68,12 +86,32 @@ class VideoRecorder {
             guard writer.status == .writing else { return }
 
             if mediaType == kCMMediaType_Video, let input = videoInput, input.isReadyForMoreMediaData {
-                if input.append(sampleBuffer) { hasWrittenVideo = true }
+                if let adaptor = overlayAdaptor, let frame = renderOverlay(on: sampleBuffer, adaptor: adaptor) {
+                    if adaptor.append(frame, withPresentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer)) {
+                        hasWrittenVideo = true
+                    }
+                } else if input.append(sampleBuffer) {
+                    // Without the overlay the frame is still kept, so a rendering failure never loses footage.
+                    hasWrittenVideo = true
+                    overlayMissed = true
+                }
             } else if mediaType == kCMMediaType_Audio, let input = audioInput, input.isReadyForMoreMediaData {
                 input.append(sampleBuffer)
             }
             if writer.status == .failed { completeRecording(url: nil) }
         }
+    }
+
+    // Called only on queue.
+    private func renderOverlay(on sampleBuffer: CMSampleBuffer, adaptor: AVAssetWriterInputPixelBufferAdaptor) -> CVPixelBuffer? {
+        guard let overlay = overlay,
+              let source = CMSampleBufferGetImageBuffer(sampleBuffer),
+              let pool = adaptor.pixelBufferPool else { return nil }
+        var output: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &output) == kCVReturnSuccess,
+              let frame = output,
+              overlay.render(source, into: frame, at: Date()) else { return nil }
+        return frame
     }
 
     func stopRecording(completion: @escaping () -> Void) {
@@ -113,9 +151,13 @@ class VideoRecorder {
         }
         let callback = onFinished
         let callbacks = stopCallbacks
+        let overlaid = url != nil && overlayAdaptor != nil && !overlayMissed
         writer = nil
         videoInput = nil
         audioInput = nil
+        overlay = nil
+        overlayAdaptor = nil
+        overlayMissed = false
         outputURL = nil
         hasWrittenVideo = false
         sessionStarted = false
@@ -123,7 +165,7 @@ class VideoRecorder {
         onFinished = nil
         stopCallbacks = []
         DispatchQueue.main.async {
-            callback?(url)
+            callback?(url, overlaid)
             callbacks.forEach { $0() }
         }
     }

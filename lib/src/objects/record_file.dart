@@ -1,7 +1,7 @@
 /// The result of a video recording, including failures without a video.
 class RecordFile {
   /// Create a new [RecordFile] instance.
-  RecordFile({this.file, this.id, this.error});
+  RecordFile({this.file, this.id, this.error, this.overlay = false});
 
   /// Recording could not start or ended without a usable video.
   static const int notStarted = -1;
@@ -24,4 +24,9 @@ class RecordFile {
   /// A retained file with an unknown error is not guaranteed to be playable.
   /// [notStarted] means recording could not start or produced no usable video.
   int? error;
+
+  /// Whether every frame of [file] carries the overlay passed to
+  /// `startRecording`. False when no overlay was requested or the device
+  /// could not draw it.
+  bool overlay;
 }

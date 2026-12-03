@@ -2,6 +2,7 @@ import AVFoundation
 
 // Run on macOS, without a camera or Flutter engine:
 // swiftc darwin/mobile_scanner/Sources/mobile_scanner/VideoRecorder.swift \
+//   darwin/mobile_scanner/Sources/mobile_scanner/RecordingOverlay.swift \
 //   test/native/video_recorder_test.swift -o /tmp/video_recorder_test
 // /tmp/video_recorder_test
 @main
@@ -30,9 +31,9 @@ struct VideoRecorderTests {
         check(condition(), "Timed out waiting for recorder completion")
     }
 
-    static func frame(_ index: Int64) -> CMSampleBuffer {
+    static func frame(_ index: Int64, width: Int = 64, height: Int = 64) -> CMSampleBuffer {
         var pixelBuffer: CVPixelBuffer?
-        check(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA,
+        check(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
                                  nil, &pixelBuffer) == kCVReturnSuccess, "Create pixel buffer")
         let buffer = pixelBuffer!
         CVPixelBufferLockBaseAddress(buffer, [])
@@ -112,14 +113,14 @@ struct VideoRecorderTests {
         let recorder = VideoRecorder()
         let first = directory.appendingPathComponent("empty.mp4")
         var events: [String] = []
-        try recorder.startRecording(to: first, videoSettings: video, audioSettings: audio) { url in
+        try recorder.startRecording(to: first, videoSettings: video, audioSettings: audio) { url, _ in
             check(Thread.isMainThread, "File callback must run on main")
             check(url == nil, "No frames must not report a successful video")
             events.append("file")
         }
         do {
             try recorder.startRecording(to: directory.appendingPathComponent("rejected.mp4"),
-                                        videoSettings: video, audioSettings: audio) { _ in
+                                        videoSettings: video, audioSettings: audio) { _, _ in
                 preconditionFailure("Rejected start must not replace the first completion")
             }
             preconditionFailure("Duplicate start must fail")
@@ -139,8 +140,9 @@ struct VideoRecorderTests {
         var saved: URL?
         var finished = false
         var reply = false
-        try recorder.startRecording(to: second, videoSettings: video, audioSettings: audio) { url in
+        try recorder.startRecording(to: second, videoSettings: video, audioSettings: audio) { url, overlaid in
             check(Thread.isMainThread, "Successful file callback must run on main")
+            check(!overlaid, "A recording without an overlay is not reported as overlaid")
             saved = url
             finished = true
         }
@@ -164,7 +166,7 @@ struct VideoRecorderTests {
         let silent = directory.appendingPathComponent("silent.mp4")
         var silentSaved: URL?
         var silentFinished = false
-        try recorder.startRecording(to: silent, videoSettings: video, audioSettings: nil) { url in
+        try recorder.startRecording(to: silent, videoSettings: video, audioSettings: nil) { url, _ in
             check(Thread.isMainThread, "Silent file callback must run on main")
             silentSaved = url
             silentFinished = true
@@ -190,7 +192,7 @@ struct VideoRecorderTests {
 
         let silentEmpty = directory.appendingPathComponent("silent-empty.mp4")
         var silentEmptyFinished = false
-        try recorder.startRecording(to: silentEmpty, videoSettings: video, audioSettings: nil) { url in
+        try recorder.startRecording(to: silentEmpty, videoSettings: video, audioSettings: nil) { url, _ in
             check(url == nil, "Video-only recording without frames must not report success")
             silentEmptyFinished = true
         }
@@ -201,17 +203,80 @@ struct VideoRecorderTests {
 
         // AVAssetWriter must not overwrite an existing file or leave stale state on failure.
         do {
-            try recorder.startRecording(to: second, videoSettings: video, audioSettings: audio) { _ in
+            try recorder.startRecording(to: second, videoSettings: video, audioSettings: audio) { _, _ in
                 preconditionFailure("Failed writer initialization must not register a completion")
             }
             preconditionFailure("Existing output must fail writer initialization")
         } catch {}
         let third = directory.appendingPathComponent("after-failed-start.mp4")
         var recovered = false
-        try recorder.startRecording(to: third, videoSettings: video, audioSettings: audio) { _ in recovered = true }
+        try recorder.startRecording(to: third, videoSettings: video, audioSettings: audio) { _, _ in recovered = true }
         recorder.stopRecording {}
         wait { recovered }
         check(FileManager.default.fileExists(atPath: second.path), "Failed start must preserve earlier video")
         print("PASS: existing output rejection preserves footage and permits retry")
+
+        try checkOverlay(in: directory, recorder: recorder)
+    }
+
+    /// Reads the red channel at (x, y), with the origin at the top-left corner.
+    static func red(_ image: CGImage, _ x: Int, _ y: Int) -> Int {
+        let bitmap = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                               bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let pixels = bitmap.data!.assumingMemoryBound(to: UInt8.self)
+        return Int(pixels[(y * image.width + x) * 4])
+    }
+
+    static func checkOverlay(in directory: URL, recorder: VideoRecorder) throws {
+        let utc = RecordingOverlay(title: "  ORDER-0042 ", utcOffsetSeconds: 7 * 3600)
+        check(utc.lines(at: Date(timeIntervalSince1970: 0)) == ["ORDER-0042", "01-01-1970 07:00:00"],
+              "Overlay prints the trimmed title and the time in the given offset")
+        check(RecordingOverlay(title: " ", utcOffsetSeconds: 0).lines(at: Date(timeIntervalSince1970: 59)) ==
+              ["01-01-1970 00:00:59"], "Blank title is skipped")
+        check(RecordingOverlay(arguments: nil) == nil, "No overlay argument means no overlay")
+        let parsed = RecordingOverlay(arguments: ["title": "A", "utcOffsetSeconds": NSNumber(value: -3600)])
+        check(parsed?.lines(at: Date(timeIntervalSince1970: 3600)) == ["A", "01-01-1970 00:00:00"],
+              "Parses the method channel arguments")
+
+        // A 3:4 source filled into a 9:16 output, like the camera frames.
+        let output = directory.appendingPathComponent("overlay.mp4")
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 360,
+            AVVideoHeightKey: 640,
+            AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
+        ]
+        var saved: URL?
+        var overlaid = false
+        try recorder.startRecording(to: output, videoSettings: settings, audioSettings: nil, overlay: utc) {
+            saved = $0
+            overlaid = $1
+        }
+        for index in 0..<30 {
+            recorder.append(sampleBuffer: frame(Int64(index), width: 480, height: 640))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        var stopped = false
+        recorder.stopRecording { stopped = true }
+        wait { stopped }
+        check(saved == output, "Overlay recording must finalize successfully")
+        check(overlaid, "Every frame carried the overlay, so the recording is reported as overlaid")
+
+        let asset = AVURLAsset(url: output)
+        let track = asset.tracks(withMediaType: .video).first!
+        check(track.naturalSize == CGSize(width: 360, height: 640), "Overlay frames are rendered at the output size")
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let image = try generator.copyCGImage(at: CMTime(value: 15, timescale: 30), actualTime: nil)
+        // Font 13 (360 * 0.037), margin 8, padding 5: the box starts at (8, 8).
+        check(red(image, 10, 10) < 100, "Top-left corner shows the dark box over the gray frame")
+        check(abs(red(image, 180, 400) - 128) < 12, "The rest of the frame keeps the camera image")
+        var brightest = 0
+        for y in 12..<44 { for x in 12..<140 { brightest = max(brightest, red(image, x, y)) } }
+        check(brightest > 200, "White overlay text is drawn inside the box")
+        print("PASS: overlay renders the title and date/time box at the top-left of the output size")
     }
 }
