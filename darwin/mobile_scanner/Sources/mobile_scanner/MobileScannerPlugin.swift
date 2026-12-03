@@ -932,7 +932,8 @@ public class MobileScannerPlugin: NSObject, FlutterPlugin, FlutterStreamHandler,
     }
 
     func startRecording(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
-        let id = (call.arguments as? [String: Any])?["id"] as? String
+        let arguments = call.arguments as? [String: Any]
+        let id = arguments?["id"] as? String
         guard !hasActiveRecording else {
             publishRecordingFile(nil, id: id)
             result(nil)
@@ -969,12 +970,14 @@ public class MobileScannerPlugin: NSObject, FlutterPlugin, FlutterStreamHandler,
         do {
             try recorder.startRecording(to: outputURL,
                                         videoSettings: videoSettings,
-                                        audioSettings: configureRecordingAudio() ? audioSettings : nil, onFinished: { [weak self] url in
+                                        audioSettings: configureRecordingAudio() ? audioSettings : nil,
+                                        overlay: RecordingOverlay(arguments: arguments?["overlay"]),
+                                        onFinished: { [weak self] url, overlaid in
                 guard let self = self else { return }
                 let id = self.recordingId
                 self.recordingId = nil
                 self.hasActiveRecording = false
-                self.publishRecordingFile(url, id: id)
+                self.publishRecordingFile(url, id: id, overlaid: overlaid)
                 self.sink?(["name": "recordState", "data": 0])
             })
             sink?(["name": "recordState", "data": 1])
@@ -1003,10 +1006,11 @@ public class MobileScannerPlugin: NSObject, FlutterPlugin, FlutterStreamHandler,
         recorder.stopRecording(completion: completion)
     }
 
-    private func publishRecordingFile(_ url: URL?, id: String?) {
+    private func publishRecordingFile(_ url: URL?, id: String?, overlaid: Bool = false) {
         var event: [String: Any] = ["name": "file", "id": id ?? ""]
         if let url = url {
             event["data"] = url.path
+            event["overlay"] = overlaid
         } else {
             event["error"] = Self.recordingNotStarted
         }

@@ -16,6 +16,7 @@ import 'package:mobile_scanner/src/mobile_scanner_view_attributes.dart';
 import 'package:mobile_scanner/src/objects/barcode.dart';
 import 'package:mobile_scanner/src/objects/barcode_capture.dart';
 import 'package:mobile_scanner/src/objects/record_file.dart';
+import 'package:mobile_scanner/src/objects/recording_overlay.dart';
 import 'package:mobile_scanner/src/objects/start_options.dart';
 import 'package:mobile_scanner/src/utils/parse_device_orientation_extension.dart';
 
@@ -86,6 +87,7 @@ class MethodChannelMobileScanner extends MobileScannerPlatform {
         file: event['data'] as String?,
         id: event['id'] as String? ?? '',
         error: event['error'] as int?,
+        overlay: event['overlay'] == true,
       );
     });
   }
@@ -267,8 +269,11 @@ class MethodChannelMobileScanner extends MobileScannerPlatform {
   }
 
   @override
-  Future<void> startRecording({String? id}) async {
-    await methodChannel.invokeMethod<void>('startRecording', {'id': id});
+  Future<void> startRecording({String? id, RecordingOverlay? overlay}) async {
+    await methodChannel.invokeMethod<void>('startRecording', {
+      'id': id,
+      if (overlay != null) 'overlay': overlay.toMap(),
+    });
   }
 
   @override

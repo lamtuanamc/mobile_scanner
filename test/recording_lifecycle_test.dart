@@ -16,6 +16,7 @@ class _RecorderPlatform extends MethodChannelMobileScanner {
   bool throwStart = false;
   bool autoFinalize = false;
   Completer<void>? stopReply;
+  RecordingOverlay? lastOverlay;
 
   @override
   Stream<Map<Object?, Object?>> get eventsStream => events.stream;
@@ -34,8 +35,9 @@ class _RecorderPlatform extends MethodChannelMobileScanner {
   }
 
   @override
-  Future<void> startRecording({String? id}) async {
+  Future<void> startRecording({String? id, RecordingOverlay? overlay}) async {
     calls.add('start:$id');
+    lastOverlay = overlay;
     if (throwStart) throw PlatformException(code: 'start-failed');
     activeId = id;
     active = true;
@@ -168,6 +170,62 @@ void main() {
       },
     );
   }
+
+  test('passes the overlay to the platform', () async {
+    const overlay = RecordingOverlay(
+      title: 'A',
+      utcOffset: Duration(hours: 7),
+    );
+    await controller.startRecording(id: 'A', overlay: overlay);
+    expect(native.lastOverlay, same(overlay));
+  });
+
+  test('reports whether the recorded file carries the overlay', () async {
+    await controller.startRecording(id: 'A');
+    await pumpEventQueue();
+    native.events.add({
+      'name': 'file',
+      'id': 'A',
+      'data': '/local/overlay.mp4',
+      'overlay': true,
+    });
+    await pumpEventQueue();
+    native.finalize(id: 'B');
+    await pumpEventQueue();
+
+    expect(files.map((file) => file?.overlay), [true, false]);
+  });
+
+  test('method channel sends the overlay arguments', () async {
+    final platform = MethodChannelMobileScanner();
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(platform.methodChannel, (call) async {
+          calls.add(call);
+          return null;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(platform.methodChannel, null),
+    );
+
+    await platform.startRecording(
+      id: 'A',
+      overlay: const RecordingOverlay(
+        title: '17606.260517.HV.VN',
+        utcOffset: Duration(hours: 5, minutes: 30),
+      ),
+    );
+    await platform.startRecording(id: 'B');
+
+    expect(calls.map((call) => call.arguments), [
+      {
+        'id': 'A',
+        'overlay': {'title': '17606.260517.HV.VN', 'utcOffsetSeconds': 19800},
+      },
+      {'id': 'B'},
+    ]);
+  });
 
   test('platform start exception reports failure and permits retry', () async {
     native.throwStart = true;

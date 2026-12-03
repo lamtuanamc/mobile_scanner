@@ -78,11 +78,14 @@ class MobileScannerHandler(
         barcodeHandler.publishEvent(mapOf("name" to "recordState", "data" to state))
     }
 
-    private val videoRecordCompletionCallback: VideoRecordCompletionCallback = { url: String?, id: String?, error: Int? ->
+    private val videoRecordCompletionCallback: VideoRecordCompletionCallback = { url: String?, id: String?, error: Int?, overlaid: Boolean ->
         // Always publish, even without a file, so Dart knows the recording has ended.
         // `error` is a CameraX VideoRecordEvent.Finalize error code, or -1 if it never started.
         val event = mutableMapOf<String, Any>("name" to "file", "id" to (id ?: ""))
-        if (url != null) event["data"] = url
+        if (url != null) {
+            event["data"] = url
+            event["overlay"] = overlaid
+        }
         if (error != null) event["error"] = error
         barcodeHandler.publishEvent(event)
     }
@@ -406,10 +409,15 @@ class MobileScannerHandler(
         val id = call.argument<String?>("id")
         val scanner = mobileScanner
         if (scanner == null) {
-            videoRecordCompletionCallback(null, id, MobileScanner.RECORDING_NOT_STARTED)
+            videoRecordCompletionCallback(null, id, MobileScanner.RECORDING_NOT_STARTED, false)
             recordStateCallback(0)
         } else {
-            scanner.startRecording(id, recordStateCallback, videoRecordCompletionCallback)
+            scanner.startRecording(
+                id,
+                RecordingOverlay.fromArguments(call.argument<Any?>("overlay")),
+                recordStateCallback,
+                videoRecordCompletionCallback,
+            )
         }
         result.success(null)
     }
