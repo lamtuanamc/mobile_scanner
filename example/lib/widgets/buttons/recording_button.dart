@@ -33,7 +33,13 @@ class RecordingButton extends StatelessWidget {
           iconSize: 32,
           icon: const Icon(Icons.missed_video_call_outlined),
           onPressed: () async {
-            await controller.startRecording(id: '999');
+            await controller.startRecording(
+              id: '999',
+              overlay: RecordingOverlay(
+                title: 'Order 999',
+                utcOffset: DateTime.now().timeZoneOffset,
+              ),
+            );
           },
         );
       },

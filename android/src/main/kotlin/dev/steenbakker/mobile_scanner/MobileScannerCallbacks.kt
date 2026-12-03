@@ -11,4 +11,4 @@ typealias ZoomScaleStateCallback = (zoomScale: Double) -> Unit
 typealias MobileScannerStartedCallback = (parameters: MobileScannerStartParameters) -> Unit
 typealias PreviewRotationCallback = (rotationDegrees: Int) -> Unit
 typealias RecordStateCallback = (state: Int) -> Unit
-typealias VideoRecordCompletionCallback = (String?, String?, Int?) -> Unit
+typealias VideoRecordCompletionCallback = (url: String?, id: String?, error: Int?, overlaid: Boolean) -> Unit

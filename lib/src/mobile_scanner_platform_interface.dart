@@ -6,6 +6,7 @@ import 'package:mobile_scanner/src/method_channel/mobile_scanner_method_channel.
 import 'package:mobile_scanner/src/mobile_scanner_view_attributes.dart';
 import 'package:mobile_scanner/src/objects/barcode_capture.dart';
 import 'package:mobile_scanner/src/objects/record_file.dart';
+import 'package:mobile_scanner/src/objects/recording_overlay.dart';
 import 'package:mobile_scanner/src/objects/start_options.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
@@ -136,8 +137,10 @@ abstract class MobileScannerPlatform extends PlatformInterface {
     throw UnimplementedError('dispose() has not been implemented.');
   }
 
-  /// Start recording.Add commentMore actions
-  Future<void> startRecording({String? id}) {
+  /// Start recording.
+  ///
+  /// When [overlay] is set, its text is burned into the recorded frames.
+  Future<void> startRecording({String? id, RecordingOverlay? overlay}) {
     throw UnimplementedError('startRecording() has not been implemented.');
   }
 

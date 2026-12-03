@@ -20,6 +20,7 @@ import 'package:mobile_scanner/src/mobile_scanner_view_attributes.dart';
 import 'package:mobile_scanner/src/objects/barcode_capture.dart';
 import 'package:mobile_scanner/src/objects/mobile_scanner_state.dart';
 import 'package:mobile_scanner/src/objects/record_file.dart';
+import 'package:mobile_scanner/src/objects/recording_overlay.dart';
 import 'package:mobile_scanner/src/objects/start_options.dart';
 
 /// The controller for the [MobileScanner] widget.
@@ -596,8 +597,10 @@ class MobileScannerController extends ValueNotifier<MobileScannerState> {
   /// with an error is emitted on [recordFile]. A second start while a recording
   /// is starting, recording or finishing also emits an error for the new id.
   ///
+  /// When [overlay] is set, its text is burned into the recorded frames.
+  ///
   /// Throws [MobileScannerException] if uninitialized or disposed.
-  Future<void> startRecording({String? id}) async {
+  Future<void> startRecording({String? id, RecordingOverlay? overlay}) async {
     _throwIfNotInitialized();
 
     if (!value.isRunning ||
@@ -612,7 +615,10 @@ class MobileScannerController extends ValueNotifier<MobileScannerState> {
     final recording = _RecordingSession(id);
     _recording = recording;
     try {
-      await MobileScannerPlatform.instance.startRecording(id: id);
+      await MobileScannerPlatform.instance.startRecording(
+        id: id,
+        overlay: overlay,
+      );
     } catch (_) {
       if (identical(_recording, recording)) {
         _recording = null;
