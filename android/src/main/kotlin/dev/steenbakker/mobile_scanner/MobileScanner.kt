@@ -10,6 +10,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
+import android.media.Image
 import android.net.Uri
 import android.os.Handler
 import android.os.HandlerThread
@@ -63,6 +64,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 class MobileScanner(
@@ -73,6 +75,7 @@ class MobileScanner(
     private val deviceOrientationListener: DeviceOrientationListener,
     private val previewRotationCallback: PreviewRotationCallback,
     private val barcodeScannerFactory: (options: BarcodeScannerOptions?) -> BarcodeScanner = ::defaultBarcodeScannerFactory,
+    private val inputImageFactory: (image: Image, rotationDegrees: Int) -> InputImage = InputImage::fromMediaImage,
 ) {
 
     init {
@@ -85,7 +88,8 @@ class MobileScanner(
     private var cameraSelector: CameraSelector? = null
     private var preview: Preview? = null
     private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
-    private var scanner: BarcodeScanner? = null
+    @VisibleForTesting
+    internal var scanner: BarcodeScanner? = null
     private var lastScanned: List<String?>? = null
     private var scannerTimeout = false
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -138,106 +142,145 @@ class MobileScanner(
      */
     @ExperimentalGetImage
     val captureOutput = ImageAnalysis.Analyzer { imageProxy -> // YUV_420_888 format
-        val mediaImage = imageProxy.image ?: return@Analyzer
-
-        val inputImage = if (invertImage) {
-            invertInputImage(imageProxy)
-        } else {
-            InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-        }
-
-        if (detectionSpeed == DetectionSpeed.NORMAL && scannerTimeout) {
-            imageProxy.close()
-            return@Analyzer
-        } else if (detectionSpeed == DetectionSpeed.NORMAL) {
-            scannerTimeout = true
-        }
-
-        scanner?.let {
-            it.process(inputImage).addOnSuccessListener { barcodes ->
-                if (detectionSpeed == DetectionSpeed.NO_DUPLICATES) {
-                    val newScannedBarcodes = barcodes.mapNotNull {
-                        barcode -> barcode.rawValue
-                    }.sorted()
-
-                    if (newScannedBarcodes == lastScanned) {
-                        // New scanned is duplicate, returning
-                        imageProxy.close()
-                        return@addOnSuccessListener
-                    }
-                    if (newScannedBarcodes.isNotEmpty()) {
-                        lastScanned = newScannedBarcodes
-                    }
-                }
-
-                val barcodeMap: MutableList<Map<String, Any?>> = mutableListOf()
-
-                for (barcode in barcodes) {
-                    if (scanWindow == null) {
-                        barcodeMap.add(barcode.data)
-                        continue
-                    }
-
-                    if (isBarcodeInScanWindow(scanWindow!!, barcode, imageProxy)) {
-                        barcodeMap.add(barcode.data)
-                    }
-                }
-
-                if (barcodeMap.isEmpty()) {
-                    imageProxy.close()
-                    return@addOnSuccessListener
-                }
-
-                val portrait = (camera?.cameraInfo?.sensorRotationDegrees ?: 0) % 180 == 0
-
-                if (!returnImage) {
-                    mobileScannerCallback(
-                        barcodeMap,
-                        null,
-                        if (portrait) inputImage.width else inputImage.height,
-                        if (portrait) inputImage.height else inputImage.width)
-                    imageProxy.close()
-                    return@addOnSuccessListener
-                }
-
-                CoroutineScope(Dispatchers.IO).launch {
-                    val bitmap = Bitmap.createBitmap(mediaImage.width, mediaImage.height, Bitmap.Config.ARGB_8888)
-                    val imageFormat = YuvToRgbConverter(activity.applicationContext)
-
-                    imageFormat.yuvToRgb(mediaImage, bitmap)
-
-                    val bmResult = rotateBitmap(bitmap, camera?.cameraInfo?.sensorRotationDegrees?.toFloat() ?: 90f)
-
-                    val stream = ByteArrayOutputStream()
-                    bmResult.compress(Bitmap.CompressFormat.PNG, 100, stream)
-                    val byteArray = stream.toByteArray()
-                    val bmWidth = bmResult.width
-                    val bmHeight = bmResult.height
-
-                    mobileScannerCallback(
-                        barcodeMap,
-                        byteArray,
-                        bmWidth,
-                        bmHeight
-                    )
-
-                    bmResult.recycle()
-                    imageProxy.close()
-                    imageFormat.release()
-                }
-
-            }.addOnFailureListener { e ->
-                mobileScannerErrorCallback(
-                    e.localizedMessage ?: e.toString()
-                )
+        // CameraX needs each frame released exactly once before delivering the next.
+        val frameReleased = AtomicBoolean(false)
+        fun releaseFrame() {
+            if (frameReleased.compareAndSet(false, true)) {
+                imageProxy.close()
             }
         }
 
-        if (detectionSpeed == DetectionSpeed.NORMAL) {
-            // Set timer and continue
+        val mediaImage = imageProxy.image
+        if (mediaImage == null) {
+            releaseFrame()
+            return@Analyzer
+        }
+
+        if (detectionSpeed == DetectionSpeed.NORMAL && scannerTimeout) {
+            releaseFrame()
+            return@Analyzer
+        } else if (detectionSpeed == DetectionSpeed.NORMAL) {
+            scannerTimeout = true
             Handler(Looper.getMainLooper()).postDelayed({
                 scannerTimeout = false
             }, detectionTimeout)
+        }
+
+        val inputImage = try {
+            if (invertImage) {
+                invertInputImage(imageProxy)
+            } else {
+                inputImageFactory(mediaImage, imageProxy.imageInfo.rotationDegrees)
+            }
+        } catch (error: Exception) {
+            releaseFrame()
+            mobileScannerErrorCallback(error.localizedMessage ?: error.toString())
+            return@Analyzer
+        }
+
+        val barcodeScanner = scanner
+        if (barcodeScanner == null) {
+            releaseFrame()
+            return@Analyzer
+        }
+
+        try {
+            barcodeScanner.process(inputImage).addOnSuccessListener { barcodes ->
+                try {
+                    if (detectionSpeed == DetectionSpeed.NO_DUPLICATES) {
+                        val newScannedBarcodes = barcodes.mapNotNull {
+                            barcode -> barcode.rawValue
+                        }.sorted()
+
+                        if (newScannedBarcodes == lastScanned) {
+                            // New scanned is duplicate, returning
+                            releaseFrame()
+                            return@addOnSuccessListener
+                        }
+                        if (newScannedBarcodes.isNotEmpty()) {
+                            lastScanned = newScannedBarcodes
+                        }
+                    }
+
+                    val barcodeMap: MutableList<Map<String, Any?>> = mutableListOf()
+
+                    for (barcode in barcodes) {
+                        if (scanWindow == null) {
+                            barcodeMap.add(barcode.data)
+                            continue
+                        }
+
+                        if (isBarcodeInScanWindow(scanWindow!!, barcode, imageProxy)) {
+                            barcodeMap.add(barcode.data)
+                        }
+                    }
+
+                    if (barcodeMap.isEmpty()) {
+                        releaseFrame()
+                        return@addOnSuccessListener
+                    }
+
+                    val portrait = (camera?.cameraInfo?.sensorRotationDegrees ?: 0) % 180 == 0
+
+                    if (!returnImage) {
+                        try {
+                            mobileScannerCallback(
+                                barcodeMap,
+                                null,
+                                if (portrait) inputImage.width else inputImage.height,
+                                if (portrait) inputImage.height else inputImage.width)
+                        } finally {
+                            releaseFrame()
+                        }
+                        return@addOnSuccessListener
+                    }
+
+                    CoroutineScope(Dispatchers.IO).launch {
+                        try {
+                            val bitmap = Bitmap.createBitmap(mediaImage.width, mediaImage.height, Bitmap.Config.ARGB_8888)
+                            val imageFormat = YuvToRgbConverter(activity.applicationContext)
+
+                            imageFormat.yuvToRgb(mediaImage, bitmap)
+
+                            val bmResult = rotateBitmap(bitmap, camera?.cameraInfo?.sensorRotationDegrees?.toFloat() ?: 90f)
+
+                            val stream = ByteArrayOutputStream()
+                            bmResult.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                            val byteArray = stream.toByteArray()
+                            val bmWidth = bmResult.width
+                            val bmHeight = bmResult.height
+
+                            mobileScannerCallback(
+                                barcodeMap,
+                                byteArray,
+                                bmWidth,
+                                bmHeight
+                            )
+
+                            bmResult.recycle()
+                            imageFormat.release()
+                        } catch (error: Exception) {
+                            mobileScannerErrorCallback(error.localizedMessage ?: error.toString())
+                        } finally {
+                            releaseFrame()
+                        }
+                    }
+                } catch (error: Exception) {
+                    releaseFrame()
+                    mobileScannerErrorCallback(error.localizedMessage ?: error.toString())
+                }
+            }.addOnFailureListener { e ->
+                releaseFrame()
+                mobileScannerErrorCallback(
+                    e.localizedMessage ?: e.toString()
+                )
+            }.addOnCanceledListener {
+                // Canceled tasks do not call the success or failure listeners.
+                releaseFrame()
+            }
+        } catch (error: Exception) {
+            releaseFrame()
+            mobileScannerErrorCallback(error.localizedMessage ?: error.toString())
         }
     }
 
@@ -482,6 +525,7 @@ class MobileScanner(
         detectionTimeout: Long,
         cameraResolutionWanted: Size?,
         invertImage: Boolean,
+        enableVideoRecording: Boolean = true,
     ) {
         this.detectionSpeed = detectionSpeed
         this.detectionTimeout = detectionTimeout
@@ -580,15 +624,10 @@ class MobileScanner(
             }
 
             val analysis = analysisBuilder.build().apply { setAnalyzer(executor, captureOutput) }
-            val recorder = Recorder.Builder()
-                    .setExecutor(executor)
-                .setTargetVideoEncodingBitRate(1300000)
-                .setQualitySelector(QualitySelector.from(Quality.HD))
-                .build()
-            videoCapture = VideoCapture.withOutput(recorder)
+            val useCases = buildUseCases(preview!!, analysis, enableVideoRecording)
 
             try {
-                camera = bindUseCases(cameraPosition, listOf(preview!!, videoCapture!!, analysis))
+                camera = bindUseCases(cameraPosition, useCases)
                 cameraSelector = cameraPosition
             } catch(exception: Exception) {
                 mobileScannerErrorCallback(NoCamera())
@@ -651,10 +690,25 @@ class MobileScanner(
 
     }
 
+    @VisibleForTesting
+    internal fun buildUseCases(preview: UseCase, analysis: UseCase, enableVideoRecording: Boolean): List<UseCase> {
+        videoCapture = if (enableVideoRecording) {
+            val recorder = Recorder.Builder()
+                .setExecutor(ContextCompat.getMainExecutor(activity))
+                .setTargetVideoEncodingBitRate(1300000)
+                .setQualitySelector(QualitySelector.from(Quality.HD))
+                .build()
+            VideoCapture.withOutput(recorder)
+        } else {
+            null
+        }
+        return listOfNotNull(preview, videoCapture, analysis)
+    }
+
     // The overlay is optional: a device that cannot bind the effect still records, without it.
     private fun bindUseCases(cameraPosition: CameraSelector, useCases: List<UseCase>): Camera? {
         val owner = activity as LifecycleOwner
-        val effect = createOverlayEffect()
+        val effect = if (videoCapture != null) createOverlayEffect() else null
         if (effect != null) {
             try {
                 return cameraProvider?.bindToLifecycle(owner, cameraPosition, useCaseGroup(useCases, effect))
@@ -812,9 +866,8 @@ class MobileScanner(
 
             return InputImage.fromBitmap(invertedBitmap, imageProxy.imageInfo.rotationDegrees)
         } finally {
-            // Release resources
-            bitmap.recycle() // Free up bitmap memory
-            imageProxy.close() // Close ImageProxy
+            // The analyzer closes the ImageProxy once ML Kit is done with the frame.
+            bitmap.recycle()
         }
     }
 
