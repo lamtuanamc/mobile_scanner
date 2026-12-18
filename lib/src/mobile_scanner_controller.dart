@@ -37,7 +37,9 @@ class MobileScannerController extends ValueNotifier<MobileScannerState> {
     this.torchEnabled = false,
     this.invertImage = false,
     this.autoZoom = false,
-  }) : detectionTimeoutMs = detectionSpeed == DetectionSpeed.normal ? detectionTimeoutMs : 0,
+    bool enableVideoRecording = true,
+  }) : _enableVideoRecording = enableVideoRecording,
+       detectionTimeoutMs = detectionSpeed == DetectionSpeed.normal ? detectionTimeoutMs : 0,
        assert(detectionTimeoutMs >= 0, 'The detection timeout must be greater than or equal to 0.'),
        assert(
          facing != CameraFacing.unknown,
@@ -111,6 +113,13 @@ class MobileScannerController extends ValueNotifier<MobileScannerState> {
   ///
   /// Only supported on Android.
   final bool autoZoom;
+
+  /// Whether Android binds video capture and its overlay when starting.
+  ///
+  /// Defaults to true. Stop the camera before changing this through [start].
+  /// The last setting is retained across restarts and camera switches.
+  bool get enableVideoRecording => _enableVideoRecording;
+  bool _enableVideoRecording;
 
   /// The internal barcode controller, that listens for detected barcodes.
   final StreamController<BarcodeCapture> _barcodesController = StreamController.broadcast();
@@ -411,7 +420,10 @@ class MobileScannerController extends ValueNotifier<MobileScannerState> {
   ///
   /// If the permission is denied on iOS, MacOS or Web, there is no way to
   /// request it again.
-  Future<void> start({CameraFacing? cameraDirection}) async {
+  Future<void> start({
+    CameraFacing? cameraDirection,
+    bool? enableVideoRecording,
+  }) async {
     if (_cameraStopFuture != null) {
       await _cameraStopFuture;
     }
@@ -483,6 +495,7 @@ class MobileScannerController extends ValueNotifier<MobileScannerState> {
       value = value.copyWith(isStarting: true);
     }
 
+    _enableVideoRecording = enableVideoRecording ?? _enableVideoRecording;
     final StartOptions options = StartOptions(
       cameraDirection: cameraDirection ?? facing,
       cameraResolution: cameraResolution,
@@ -493,6 +506,7 @@ class MobileScannerController extends ValueNotifier<MobileScannerState> {
       torchEnabled: torchEnabled,
       invertImage: invertImage,
       autoZoom: autoZoom,
+      enableVideoRecording: _enableVideoRecording,
     );
 
     try {

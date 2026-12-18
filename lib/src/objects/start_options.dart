@@ -17,6 +17,7 @@ class StartOptions {
     required this.torchEnabled,
     required this.invertImage,
     required this.autoZoom,
+    this.enableVideoRecording = true,
   });
 
   /// The direction for the camera.
@@ -51,6 +52,11 @@ class StartOptions {
   /// option.
   final bool autoZoom;
 
+  /// Whether to bind the Android video capture use case and recording overlay.
+  ///
+  /// Defaults to true for compatibility. Other platforms ignore this option.
+  final bool enableVideoRecording;
+
   /// Converts this object to a map.
   Map<String, Object?> toMap() {
     return <String, Object?>{
@@ -68,6 +74,7 @@ class StartOptions {
       'torch': torchEnabled,
       'invertImage': invertImage,
       'autoZoom': autoZoom,
+      'enableVideoRecording': enableVideoRecording,
     };
   }
 }

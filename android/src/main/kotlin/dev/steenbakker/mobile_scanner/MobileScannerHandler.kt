@@ -196,6 +196,7 @@ class MobileScannerHandler(
             null
         }
         val invertImage: Boolean = call.argument<Boolean>("invertImage") ?: false
+        val enableVideoRecording: Boolean = call.argument<Boolean>("enableVideoRecording") ?: true
 
         val barcodeScannerOptions: BarcodeScannerOptions? = buildBarcodeScannerOptions(formats, autoZoom)
 
@@ -267,6 +268,7 @@ class MobileScannerHandler(
             timeout.toLong(),
             cameraResolution,
             invertImage,
+            enableVideoRecording,
         )
     }
 
