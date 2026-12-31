@@ -68,6 +68,22 @@ public class MobileScannerPlugin: NSObject, FlutterPlugin, FlutterStreamHandler,
     var deviceOrientation: UIDeviceOrientation = UIDeviceOrientation.unknown
 #endif
     
+    /// Observer for the notification that the app is about to terminate.
+    private var willTerminateObserver: NSObjectProtocol?
+
+    /// Whether the app is terminating, and the engine is therefore being destroyed.
+    ///
+    /// Only read and written on the main thread.
+    private var terminating = false
+
+    /// Whether a frame notification is already queued on the main queue.
+    ///
+    /// Written from the video queue and cleared on the main queue, so it is guarded by
+    /// ``frameNotificationLock``.
+    private var pendingFrameNotification = false
+
+    private let frameNotificationLock = NSLock()
+
     private var stopped: Bool {
         return videoDevice == nil || captureSession == nil
     }
@@ -104,6 +120,27 @@ public class MobileScannerPlugin: NSObject, FlutterPlugin, FlutterStreamHandler,
     init(_ registry: FlutterTextureRegistry) {
         self.registry = registry
         super.init()
+
+#if os(iOS)
+        let willTerminate = UIApplication.willTerminateNotification
+#else
+        let willTerminate = NSApplication.willTerminateNotification
+#endif
+        // Stop the camera as soon as the app starts terminating. The engine destroys its shell
+        // during termination, after which any call into the texture registry dereferences
+        // released memory, and the plugin has no way to observe that from the registry itself.
+        willTerminateObserver = NotificationCenter.default.addObserver(
+            forName: willTerminate, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.terminating = true
+            self?.releaseCamera()
+        }
+    }
+
+    deinit {
+        if let observer = willTerminateObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
     
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -157,13 +194,51 @@ public class MobileScannerPlugin: NSObject, FlutterPlugin, FlutterStreamHandler,
         return Unmanaged<CVPixelBuffer>.passRetained(latestBuffer)
     }
     
+    /// Notifies the texture registry that a new frame is available.
+    ///
+    /// This is called from the video queue, while the Flutter engine is torn down on the main
+    /// thread, so the notification is hopped to the main queue to serialize it against that
+    /// teardown.
+    ///
+    /// At most one notification is in flight at a time. The registry always reads the newest
+    /// buffer, so queueing one block per captured frame would only pile up redundant work on a
+    /// main thread that is already behind.
+    private func notifyFrameAvailable(for frameTextureId: Int64) {
+        frameNotificationLock.lock()
+        if pendingFrameNotification {
+            frameNotificationLock.unlock()
+
+            return
+        }
+        pendingFrameNotification = true
+        frameNotificationLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                return
+            }
+
+            self.frameNotificationLock.lock()
+            self.pendingFrameNotification = false
+            self.frameNotificationLock.unlock()
+
+            // Drop the frame if the engine is going away, or if the texture was released or
+            // replaced while this block was queued.
+            guard !self.terminating, self.textureId == frameTextureId else {
+                return
+            }
+
+            self.registry.textureFrameAvailable(frameTextureId)
+        }
+    }
+
     var nextScanTime = 0.0
     var imagesCurrentlyBeingProcessed = false
     
     // Gets called when a new image is added to the buffer
     public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         // Ignore invalid texture id.
-        if textureId == nil {
+        guard let frameTextureId = textureId else {
             return
         }
         if output === audioDataOutput {
@@ -174,20 +249,22 @@ public class MobileScannerPlugin: NSObject, FlutterPlugin, FlutterStreamHandler,
             return
         }
         latestBuffer = imageBuffer
-        registry.textureFrameAvailable(textureId)
-        
+        notifyFrameAvailable(for: frameTextureId)
+
         let currentTime = Date().timeIntervalSince1970
         let eligibleForScan = currentTime > nextScanTime && !imagesCurrentlyBeingProcessed
         if ((detectionSpeed == DetectionSpeed.normal || detectionSpeed == DetectionSpeed.noDuplicates) && eligibleForScan || detectionSpeed == DetectionSpeed.unrestricted) {
             nextScanTime = currentTime + timeoutSeconds
             imagesCurrentlyBeingProcessed = true
+            // Hold on to this frame: the next frame replaces latestBuffer, and releaseCamera clears it.
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                if self!.latestBuffer == nil {
+                var cgImage: CGImage?
+                let status = VTCreateCGImageFromCVPixelBuffer(imageBuffer, options: nil, imageOut: &cgImage)
+                guard status == kCVReturnSuccess, let currentImage = cgImage else {
+                    self?.imagesCurrentlyBeingProcessed = false
                     return
                 }
-                var cgImage: CGImage?
-                VTCreateCGImageFromCVPixelBuffer(self!.latestBuffer, options: nil, imageOut: &cgImage)
-                let imageRequestHandler = VNImageRequestHandler(cgImage: cgImage!)
+                let imageRequestHandler = VNImageRequestHandler(cgImage: currentImage)
                 do {
                     let barcodeRequest: VNDetectBarcodesRequest = VNDetectBarcodesRequest(completionHandler: { [weak self] (request, error) in
                         self?.imagesCurrentlyBeingProcessed = false
